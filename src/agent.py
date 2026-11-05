@@ -31,7 +31,7 @@ from tkinter import scrolledtext
 import pyautogui
 import pyperclip
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
@@ -145,6 +145,11 @@ class Agent:
         notes = []
         status = "done"
         try:
+            w, h = pyautogui.size()
+            notes.append("屏幕 %dx%d" % (w, h))
+        except Exception:
+            pass
+        try:
             for a in job.get("actions") or []:
                 notes.append(do_action(a))
         except Exception as e:
@@ -155,14 +160,19 @@ class Agent:
         except Exception as e:
             shot = ""
             notes.append("截屏失败: %s" % e)
-        try:
-            http_json("%s/pc/result" % self.relay, {
-                "token": self.token, "job_id": jid, "status": status,
-                "note": "; ".join(notes), "screenshot": shot,
-            }, timeout=30)
-            self.log("任务 #%s 已交回(%s)" % (jid, status))
-        except Exception as e:
-            self.log("交结果失败: %s" % e)
+        last_err = None
+        for attempt in range(3):
+            try:
+                http_json("%s/pc/result" % self.relay, {
+                    "token": self.token, "job_id": jid, "status": status,
+                    "note": "; ".join(notes), "screenshot": shot,
+                }, timeout=30)
+                self.log("任务 #%s 已交回(%s)" % (jid, status))
+                return
+            except Exception as e:
+                last_err = e
+                time.sleep(5)
+        self.log("交结果失败(已试3次): %s" % last_err)
 
 
 def main():
