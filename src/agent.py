@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PCAgent v0.1: 让 Muse 能操作这台 Windows 电脑的小软件。
+"""PCAgent v0.3: 让 Muse 能操作这台 Windows 电脑的小软件。
 
 原理和手机的 PhoneAgent 一样: 本软件每 2 秒问一次中间站
 (https://dapeng.pythonanywhere.com/pc/poll) 有没有新任务,
@@ -12,8 +12,37 @@ Muse 再看截图决定下一步。
 安全:
 - 只有带正确口令的任务才会被执行。
 - 本版只做看屏幕、点鼠标、打字;不会自己点"保存""过账""提交"
-  这类会落数据的按钮,那些步骤必须由人在电脑前确认。
+  "审核""删除"这类会落数据或不可逆的按钮,那些步骤必须由人在电脑前确认。
 - 把鼠标移到屏幕左上角会立刻停下当前动作(pyautogui 安全角)。
+
+动作 (job 的 actions 数组, 每项一个 dict, 键 "type"):
+- probe: 探查窗口控件树 {"type":"probe","title":"采购入库单","class":"TBuyBill"}
+- click: 点坐标 {"type":"click","x":119,"y":384}
+- type: 粘贴一段文字(中文可靠) {"type":"type","text":"山东康华"}
+- key: 按一个键 {"type":"key","key":"enter"} (enter/tab/down/home/esc 等)
+- keytext: 逐字按键打一段文字, 含字母时自动切英文输入法
+  {"type":"keytext","text":"26092319M1"}
+- hotkey: 组合键 {"type":"hotkey","keys":["ctrl","v"]}
+- uifill: 按内部名填表头字段 {"type":"uifill","name":"CctBTypeBuy",
+  "text":"山东康华","enter":true} ; 也可用 "field":"供货单位"
+- uiselect: 下拉框按文字选值 {"type":"uiselect","field":"运输方式",
+  "text":"冷藏运输车"} ; 也可用 "center":[524,264]
+- uiclick: 按名字点按钮 {"type":"uiclick","text":"打印"}
+  (保存/过账/提交/审核/删除 会被拒绝)
+- fillrow: 填明细一行(键盘走完全程, 不用再逐格点):
+  {"type":"fillrow","code":"优利特（同型）","batch":"26092319M1",
+   "prod":"2026-09-21","exp":"2027-09-20","qty":"2","price":"336",
+   "x":119,"y":384}
+  顺序: 商品编号(回车)->批号(回车)->生产日期(回车)->有效期至(回车)
+  ->数量(回车)->单价(回车)->金额(回车)->下一格。
+  "price" 可省: 不填就是单价自动跳出, 只按回车确认; 新产品单价
+  不自动出来时才传 price 手填。x/y 只第一行传(点商品编号),
+  后面的行由 nextrow 定位, 不用传。
+- nextrow: 到下一行商品编号 {"type":"nextrow"}
+  (向下箭头到下一行同列, 再按 Home 到行首)
+- open: 打开文件/程序 {"type":"open","path":"..."}
+- sleep: 等几秒 {"type":"sleep","seconds":2}
+- screenshot: 只截屏 {"type":"screenshot"}
 """
 import base64
 import io
@@ -31,10 +60,36 @@ from tkinter import scrolledtext
 import pyautogui
 import pyperclip
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
+
+# 表头字段: 界面标签 -> (内部名, 中心点真实像素, 来自探查 job 274)
+FIELD_MAP = {
+    "供货单位": ("CctBTypeBuy", (204, 242)),
+    "收货仓库": ("CctKTypeIn", (444, 242)),
+    "经手人": ("CctEType", (604, 242)),
+    "部门": ("CctDType", (764, 242)),
+    "审核人": ("CctCheckE", (956, 242)),
+    "摘要": ("CctComment", (1204, 242)),
+    "附注": ("CctExplain", (1524, 242)),
+    "进货单号": ("FBuyInvoice", (216, 264)),
+    "单据编号": ("CctBillCode", (1492, 180)),
+    "制单人": ("CctBillE", (1855, 180)),
+    "整单折扣": ("CpnlHeader0", (1084, 286)),
+    "验收": ("FedYS_DHWD", (844, 286)),
+}
+# 下拉框: 界面标签 -> 中心点真实像素 (TQFXwLabelComBox, 来自探查 job 274)
+COMBO_MAP = {
+    "运输方式": (524, 264),
+    "运输地点": (844, 264),
+    "运输单位": (1164, 264),
+    "温控方式": (204, 286),
+    "温控状态": (524, 286),
+}
+# 不自动点的按钮 (会落数据或不可逆)
+BLOCKED_BUTTONS = ("保存", "过账", "提交", "审核", "删除")
 
 
 def load_config():
@@ -74,6 +129,249 @@ def screenshot_b64():
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+# ---------------- UIA 查找 ----------------
+
+def _uia_foreground():
+    """取前台窗口的 UIA 包装; 失败返回 None。"""
+    try:
+        from pywinauto import Desktop
+        import ctypes
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        return Desktop(backend="uia").window(handle=hwnd)
+    except Exception:
+        return None
+
+
+def _find_buy_bill(root):
+    """在前台窗口里找采购入库单子窗口 TBuyBill; 找不到就用前台窗口本身。"""
+    if root is None:
+        return None
+    t0 = time.time()
+    queue = [root]
+    seen = set()
+    while queue and time.time() - t0 < 10.0:
+        el = queue.pop(0)
+        try:
+            eid = el.element_info.handle
+        except Exception:
+            eid = id(el)
+        if eid in seen:
+            continue
+        seen.add(eid)
+        try:
+            if (el.class_name() or "") == "TBuyBill":
+                return el
+        except Exception:
+            pass
+        try:
+            for ch in el.children():
+                queue.append(ch)
+        except Exception:
+            pass
+    return root
+
+
+def _bfs(root, timeout=10.0):
+    """广度优先遍历控件树, 逐个让出控件。"""
+    t0 = time.time()
+    queue = [root]
+    seen = set()
+    while queue and time.time() - t0 < timeout:
+        el = queue.pop(0)
+        try:
+            eid = el.element_info.handle
+        except Exception:
+            eid = id(el)
+        if eid in seen:
+            continue
+        seen.add(eid)
+        yield el
+        try:
+            for ch in el.children():
+                queue.append(ch)
+        except Exception:
+            pass
+
+
+def _center(el):
+    try:
+        rr = el.rectangle()
+        return ((rr.left + rr.right) // 2, (rr.top + rr.bottom) // 2)
+    except Exception:
+        return None
+
+
+def _find_field(root, name, expect_center):
+    """找表头字段 Pane: 先按内部名, 找不到再按离期望中心最近的。"""
+    best = None
+    best_d = None
+    for el in _bfs(root):
+        try:
+            if (el.class_name() or "") not in ("TQFGLabelBtnEdit", "TQFGLabelEdit"):
+                continue
+            if (el.window_text() or "").strip() == name:
+                return el
+            c = _center(el)
+            if c is not None and expect_center is not None:
+                d = abs(c[0] - expect_center[0]) + abs(c[1] - expect_center[1])
+                if best_d is None or d < best_d:
+                    best_d = d
+                    best = el
+        except Exception:
+            continue
+    if best is not None and best_d is not None and best_d <= 80:
+        return best
+    return None
+
+
+def _find_combo(root, expect_center):
+    """找下拉框 TQFXwLabelComBox: 离期望中心最近的。"""
+    best = None
+    best_d = None
+    for el in _bfs(root):
+        try:
+            if (el.class_name() or "") != "TQFXwLabelComBox":
+                continue
+            c = _center(el)
+            if c is None:
+                continue
+            d = abs(c[0] - expect_center[0]) + abs(c[1] - expect_center[1])
+            if best_d is None or d < best_d:
+                best_d = d
+                best = el
+        except Exception:
+            continue
+    if best is not None and best_d is not None and best_d <= 80:
+        return best
+    return None
+
+
+def _find_button(root, text):
+    """按名字找按钮 (TQFXwBitBtn, 名字完全相等优先, 其次包含)。"""
+    contains = None
+    for el in _bfs(root):
+        try:
+            if (el.class_name() or "") != "TQFXwBitBtn":
+                continue
+            nm = (el.window_text() or "").strip()
+            if nm == text:
+                return el
+            if contains is None and text and text in nm:
+                contains = el
+        except Exception:
+            continue
+    return contains
+
+
+def _grid_details(root):
+    """明细表控件 TQFVchGridClass 的详细属性: 标识、框架、是否支持
+    GridPattern / TablePattern / LegacyIAccessible。"""
+    try:
+        grid = None
+        for el in _bfs(root):
+            try:
+                if "Grid" in (el.class_name() or ""):
+                    grid = el
+                    break
+            except Exception:
+                continue
+        if grid is None:
+            return "明细表控件: 没找到 TQFVchGridClass"
+        info = grid.element_info
+        lines = ["明细表控件详情:"]
+        lines.append("  类名: %s" % (grid.class_name() or ""))
+        try:
+            lines.append("  AutomationId: %s" % (getattr(info, "automation_id", "") or ""))
+        except Exception:
+            pass
+        try:
+            lines.append("  FrameworkId: %s" % (getattr(info, "framework_id", "") or ""))
+        except Exception:
+            pass
+        try:
+            lines.append("  句柄: %s" % info.handle)
+        except Exception:
+            pass
+        try:
+            rr = grid.rectangle()
+            lines.append("  区域: (%d,%d)-(%d,%d)" % (rr.left, rr.top, rr.right, rr.bottom))
+        except Exception:
+            pass
+        for pname, attr in (("GridPattern", "iface_grid"),
+                            ("TablePattern", "iface_table"),
+                            ("LegacyIAccessible", "iface_legacy_iaccessible")):
+            try:
+                getattr(grid, attr)
+                lines.append("  %s: 支持" % pname)
+            except Exception:
+                lines.append("  %s: 不支持" % pname)
+        return "\n".join(lines)
+    except Exception as e:
+        return "明细表控件详情: 失败 %s" % e
+
+
+# ---------------- 输入法 ----------------
+
+def _ime_is_chinese():
+    """前台窗口的输入法是不是中文状态: True 中文 / False 英文 / None 不知道。"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        imm32 = ctypes.windll.imm32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        himc = imm32.ImmGetContext(hwnd)
+        if not himc:
+            return None
+        try:
+            conv = ctypes.c_ulong(0)
+            sent = ctypes.c_ulong(0)
+            if imm32.ImmGetConversionStatus(himc, ctypes.byref(conv), ctypes.byref(sent)):
+                return bool(conv.value & 0x0001)  # IME_CMODE_NATIVE
+            return None
+        finally:
+            imm32.ImmReleaseContext(hwnd, himc)
+    except Exception:
+        return None
+
+
+def _ime_ensure_english():
+    """切到英文输入法(按 Shift 切换)。返回 True 表示切换过, 调用方打完字要切回。"""
+    st = _ime_is_chinese()
+    if st is False:
+        return False
+    # 中文状态, 或查不到(默认当中文) -> 按 Shift 切英文
+    pyautogui.press("shift")
+    time.sleep(0.3)
+    return True
+
+
+def _type_keys(text, ime_en=False):
+    """逐字按键打一段文字 (明细格里粘贴不好使, 只能逐字敲)。
+    ime_en 且文字含字母时: 先切英文输入法, 打完再切回中文。"""
+    toggled = False
+    if ime_en and any("a" <= c <= "z" or "A" <= c <= "Z" for c in text):
+        toggled = _ime_ensure_english()
+    try:
+        for ch in text:
+            if len(ch) == 1 and (ch.isalnum() or ch in "-./"):
+                pyautogui.press(ch)
+            else:
+                pyperclip.copy(ch)
+                pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.05)
+    finally:
+        if toggled:
+            pyautogui.press("shift")
+            time.sleep(0.3)
+    return "按键输入 %d 字" % len(text)
+
+
+# ---------------- 探查 ----------------
+
 def probe_controls(title=None, max_items=150, time_budget=25.0, target_class=None, depth_cap=4):
     """Dump the UI Automation control tree of a window (v0.2.1 probe).
 
@@ -88,6 +386,9 @@ def probe_controls(title=None, max_items=150, time_budget=25.0, target_class=Non
     Win32 backend and report that. Capped by item count, text size
     and time so the relay result stays small. Never raises:
     failures become a short message.
+    v0.3.0: 末尾附明细表控件 TQFVchGridClass 的详细属性
+    (AutomationId / FrameworkId / GridPattern / TablePattern /
+    LegacyIAccessible)。
     """
     import time
     t0 = time.time()
@@ -226,6 +527,11 @@ def probe_controls(title=None, max_items=150, time_budget=25.0, target_class=Non
                 lines.extend(witems)
             except Exception as e:
                 lines.append("Win32 后备探查失败: %s" % e)
+        # v0.3.0: 明细表控件的详细属性
+        try:
+            lines.append(_grid_details(target))
+        except Exception as e:
+            lines.append("明细表控件详情: 失败 %s" % e)
         text = "\n".join(lines)
         if len(text) > 15000:
             text = text[:15000] + "\n…(已截断)"
@@ -234,11 +540,220 @@ def probe_controls(title=None, max_items=150, time_budget=25.0, target_class=Non
         return "探查失败: %s" % e
 
 
+# ---------------- 新动作: 表头 / 下拉框 / 按钮 ----------------
+
+def _uifill(a):
+    """按内部名填表头字段: 点控件中心, 粘贴文字, 需要时按回车。
+    收货仓库/经手人填完要按回车值才留住, 所以默认 enter=true。"""
+    try:
+        name = (a.get("name") or "").strip()
+        field = (a.get("field") or "").strip()
+        text = a.get("text", "")
+        enter = a.get("enter", True)
+        expect = None
+        if not name and field:
+            if field in FIELD_MAP:
+                name, expect = FIELD_MAP[field]
+            else:
+                return "填表头失败: 不认识字段「%s」" % field
+        if not name:
+            return "填表头失败: 没给 name 或 field"
+        if expect is None and field in FIELD_MAP:
+            expect = FIELD_MAP[field][1]
+        root = _find_buy_bill(_uia_foreground())
+        if root is None:
+            return "填表头失败: 取不到前台窗口"
+        el = _find_field(root, name, expect)
+        if el is None:
+            return "填表头失败: 没找到控件「%s」" % name
+        c = _center(el)
+        if c is None:
+            return "填表头失败: 控件「%s」没位置" % name
+        pyautogui.click(c[0], c[1])
+        time.sleep(0.8)
+        pyperclip.copy(text)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.3)
+        if enter:
+            pyautogui.press("enter")
+            time.sleep(1.0)
+        return "填表头 %s=%s" % (field or name, text)
+    except Exception as e:
+        return "填表头失败: %s" % e
+
+
+def _uiselect(a):
+    """下拉框按文字选值: 点开, 粘贴文字, 按回车确认。"""
+    try:
+        field = (a.get("field") or "").strip()
+        text = a.get("text", "")
+        center = a.get("center")
+        expect = None
+        if field:
+            if field in COMBO_MAP:
+                expect = COMBO_MAP[field]
+            else:
+                return "选下拉框失败: 不认识字段「%s」" % field
+        elif center:
+            expect = (int(center[0]), int(center[1]))
+        if expect is None:
+            return "选下拉框失败: 没给 field 或 center"
+        root = _find_buy_bill(_uia_foreground())
+        if root is None:
+            return "选下拉框失败: 取不到前台窗口"
+        el = _find_combo(root, expect)
+        if el is None:
+            return "选下拉框失败: 没找到 %s 的下拉框" % (field or expect)
+        c = _center(el)
+        if c is None:
+            return "选下拉框失败: 下拉框没位置"
+        pyautogui.click(c[0], c[1])
+        time.sleep(0.8)
+        pyperclip.copy(text)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.3)
+        pyautogui.press("enter")
+        time.sleep(1.0)
+        return "选下拉框 %s=%s" % (field or expect, text)
+    except Exception as e:
+        return "选下拉框失败: %s" % e
+
+
+def _uiclick(a):
+    """按名字点按钮。保存/过账/提交/审核/删除不自动点。"""
+    try:
+        text = (a.get("text") or "").strip()
+        if not text:
+            return "点按钮失败: 没给 text"
+        for bad in BLOCKED_BUTTONS:
+            if bad in text:
+                return "拒绝: 不自动点「%s」" % text
+        root = _uia_foreground()
+        if root is None:
+            return "点按钮失败: 取不到前台窗口"
+        el = _find_button(root, text)
+        if el is None:
+            # 按钮可能在主窗口里, 而前台是子窗口: 到桌面级再找一遍
+            try:
+                from pywinauto import Desktop
+                for w in Desktop(backend="uia").windows():
+                    el = _find_button(w, text)
+                    if el is not None:
+                        break
+            except Exception:
+                pass
+        if el is None:
+            return "点按钮失败: 没找到按钮「%s」" % text
+        try:
+            el.click()
+        except Exception:
+            c = _center(el)
+            if c is None:
+                return "点按钮失败: 按钮「%s」没位置" % text
+            pyautogui.click(c[0], c[1])
+        time.sleep(0.8)
+        return "点按钮「%s」" % text
+    except Exception as e:
+        return "点按钮失败: %s" % e
+
+
+# ---------------- 新动作: 明细行 ----------------
+
+def _fillrow(a):
+    """填明细一行 (键盘走完全程):
+    商品编号(回车)->批号(回车)->生产日期(回车)->有效期至(回车)
+    ->数量(回车)->单价(回车)->金额(回车)->下一格。
+    price 可省: 不传就是单价自动跳出, 只按回车确认; 新产品单价
+    不自动出来时才传 price 手填。x/y 只第一行传 (点商品编号),
+    后面的行由 nextrow 定位, 不用传。"""
+    try:
+        notes = []
+        x, y = a.get("x"), a.get("y")
+        if x is not None and y is not None:
+            pyautogui.click(int(x), int(y))
+            notes.append("点商品编号(%s,%s)" % (x, y))
+            time.sleep(1.5)
+        code = a.get("code", "")
+        if code:
+            pyperclip.copy(code)
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.3)
+            notes.append("商品编号 %s" % code)
+        pyautogui.press("enter")
+        time.sleep(3.0)  # 等商品查出来 (名称/规格/厂家/数量/单价自动填)
+        notes.append("回车->批号")
+        batch = a.get("batch", "")
+        if batch:
+            _type_keys(batch, ime_en=True)
+            notes.append("批号 %s" % batch)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        notes.append("回车->生产日期")
+        prod = a.get("prod", "")
+        if prod:
+            _type_keys(prod)
+            notes.append("生产日期 %s" % prod)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        notes.append("回车->有效期至")
+        exp = a.get("exp", "")
+        if exp:
+            _type_keys(exp)
+            notes.append("有效期至 %s" % exp)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        notes.append("回车->数量")
+        qty = a.get("qty", "")
+        if qty:
+            _type_keys(str(qty))
+            notes.append("数量 %s" % qty)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        notes.append("回车->单价")
+        price = a.get("price", "")
+        if price not in ("", None):
+            _type_keys(str(price))
+            notes.append("单价 %s(手填)" % price)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        notes.append("回车->金额")
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        notes.append("回车->下一格")
+        return "填一行: " + "; ".join(notes)
+    except Exception as e:
+        return "填一行失败: %s" % e
+
+
+def _nextrow(a):
+    """到下一行商品编号: 向下箭头到下一行同列, 再按 Home 到行首。"""
+    try:
+        pyautogui.press("down")
+        time.sleep(0.5)
+        pyautogui.press("home")
+        time.sleep(0.5)
+        return "下一行: 向下+Home"
+    except Exception as e:
+        return "下一行失败: %s" % e
+
+
 def do_action(a):
     t = (a.get("type") or "").strip()
     if t == "probe":
         return probe_controls(a.get("title") or None,
                               target_class=a.get("class") or None)
+    if t == "uifill":
+        return _uifill(a)
+    if t == "uiselect":
+        return _uiselect(a)
+    if t == "uiclick":
+        return _uiclick(a)
+    if t == "fillrow":
+        return _fillrow(a)
+    if t == "nextrow":
+        return _nextrow(a)
+    if t == "keytext":
+        return _type_keys(a.get("text", ""), ime_en=bool(a.get("ime_en", True)))
     if t == "click":
         pyautogui.click(int(a.get("x", 0)), int(a.get("y", 0)))
         return "点击(%s,%s)" % (a.get("x"), a.get("y"))
