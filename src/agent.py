@@ -64,7 +64,7 @@ from tkinter import scrolledtext
 import pyautogui
 import pyperclip
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
@@ -744,7 +744,11 @@ def _nextrow(a):
 def _activate(a):
     """按名字把窗口调到前面, 不用看截图:
     title 含文字 或 class 等于类名。顶层窗口和子窗口
-    (MDI 导航图/入库单)都能找; 最小化的先恢复。"""
+    (MDI 导航图/入库单)都能找。
+    办法: 先按标题在顶层窗口里找千方百剂主窗口
+    (探查同款办法), 再从主窗口往下找子窗口。
+    主窗口调出来后直接最大化, 这样坐标才对得上;
+    只有被最小化了才按恢复, 最大化的不动它。"""
     try:
         from pywinauto import Desktop
         title = (a.get("title") or "").strip()
@@ -752,56 +756,77 @@ def _activate(a):
         if not title and not cls:
             return "调窗口失败: 没给 title 或 class"
         desk = Desktop(backend="uia")
-        best = None
-        best_rank = 99
+        # 1) 先找千方百剂主窗口: 顶层窗口里标题含"千方百剂"的
+        main = None
         for w in desk.windows():
-            cands = [w]
             try:
-                for el in _bfs(w, timeout=5.0):
-                    cands.append(el)
+                wt = w.window_text() or ""
             except Exception:
-                pass
-            for el in cands:
-                try:
-                    t = (el.window_text() or "")
-                except Exception:
-                    t = ""
+                wt = ""
+            if "千方百剂" in wt:
+                main = w
+                break
+        if main is None:
+            return "调窗口失败: 没找到千方百剂主窗口(程序可能没开)"
+        # 2) 目标就是主窗口本身
+        is_main = (cls == "TfrmMainClient") or (title and "千方百剂" in title and not cls)
+        if is_main:
+            target = main
+        else:
+            # 3) 目标是子窗口: 从主窗口往下找
+            try:
+                root = main.wrapper_object()
+            except Exception:
+                root = main
+            target = None
+            for el in _bfs(root, timeout=10.0):
                 try:
                     c = (el.class_name() or "")
                 except Exception:
                     c = ""
-                rank = None
+                try:
+                    t = (el.window_text() or "")
+                except Exception:
+                    t = ""
                 if cls and c == cls:
-                    rank = 0
-                elif title and t == title:
-                    rank = 1
-                elif title and title in t:
-                    rank = 2
-                if rank is not None and rank < best_rank:
-                    best = el
-                    best_rank = rank
-                    if rank == 0:
-                        break
-            if best_rank == 0:
-                break
-        if best is None:
+                    target = el
+                    break
+                if title and t == title:
+                    target = el
+                    break
+                if title and title in t and target is None:
+                    target = el
+        if target is None:
             return "调窗口失败: 没找到「%s%s」" % (title, (" class=" + cls) if cls else "")
         try:
-            best.restore()
+            wobj = target.wrapper_object()
+        except Exception:
+            wobj = target
+        # 只有最小化了才恢复; 最大化的不动, 不然会变小
+        try:
+            if wobj.is_minimized():
+                wobj.restore()
+                time.sleep(0.3)
         except Exception:
             pass
-        time.sleep(0.3)
         try:
-            best.set_focus()
+            wobj.set_focus()
         except Exception as e:
             return "调窗口失败: 放前面失败 %s" % e
-        time.sleep(0.8)
+        time.sleep(0.5)
+        # 主窗口直接最大化, 保证坐标对得上
+        if is_main:
+            try:
+                wobj.maximize()
+                time.sleep(0.5)
+            except Exception:
+                pass
         try:
-            t = best.window_text() or ""
-            r = best.rectangle()
+            t = wobj.window_text() or ""
+            r = wobj.rectangle()
             return "调窗口到前面「%s」(%s,%s)-(%s,%s)" % (t, r.left, r.top, r.right, r.bottom)
         except Exception:
-            return "调窗口到前面「%s」" % title
+            return "调窗口到前面「%s」" % (title or cls)
     except Exception as e:
         return "调窗口失败: %s" % e
 
