@@ -14,7 +14,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name PCAgent src/agent.py
+        run: pyinstaller --onefile --windowed --name PCAgent --collect-all comtypes --collect-all pywinauto src/agent.py
       - uses: actions/upload-artifact@v4
         with:
           name: PCAgent-exe

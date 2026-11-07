@@ -31,7 +31,7 @@ from tkinter import scrolledtext
 import pyautogui
 import pyperclip
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
@@ -74,8 +74,135 @@ def screenshot_b64():
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def probe_controls(title=None, max_items=150, time_budget=25.0):
+    """Dump the UI Automation control tree of a window (v0.2.0 probe).
+
+    Target: the window whose title contains `title`, or the foreground
+    window when title is empty. Returns a plain-text summary:
+    one line per visible control: TYPE | ClassName | "name" |
+    rect(L,T,R,B) | center(cx,cy). UIA first; if it sees almost
+    nothing, also try the classic Win32 backend and report that.
+    Capped by item count, text size and time so the relay result
+    stays small. Never raises: failures become a short message.
+    """
+    import time
+    t0 = time.time()
+    try:
+        from pywinauto import Desktop
+    except Exception as e:
+        return "探查失败: pywinauto 不可用: %s" % e
+    try:
+        desk = Desktop(backend="uia")
+        target = None
+        if title:
+            for w in desk.windows():
+                try:
+                    wt = w.window_text() or ""
+                except Exception:
+                    wt = ""
+                if title.lower() in wt.lower():
+                    target = w
+                    break
+            if target is None:
+                return "探查: 没找到标题含「%s」的窗口" % title
+        else:
+            import ctypes
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            if not hwnd:
+                return "探查: 取不到前台窗口"
+            target = desk.window(handle=hwnd)
+        try:
+            wtitle = target.window_text() or ""
+            wclass = target.class_name() or ""
+            r = target.rectangle()
+            wrect = "(%d,%d)-(%d,%d)" % (r.left, r.top, r.right, r.bottom)
+            pid = target.process_id()
+        except Exception as e:
+            return "探查失败: 读窗口信息出错: %s" % e
+        lines = ["窗口: 「%s」 %s %s 进程%d" % (wtitle, wclass, wrect, pid)]
+        # Breadth-first walk, depth-capped, so one huge tree cannot hang us.
+        items = []
+        hidden = 0
+        queue = [(target, 0)]
+        seen = set()
+        while queue and len(items) < max_items and time.time() - t0 < time_budget:
+            el, depth = queue.pop(0)
+            try:
+                eid = el.element_info.handle
+            except Exception:
+                eid = id(el)
+            if eid in seen:
+                continue
+            seen.add(eid)
+            if depth > 0:
+                try:
+                    vis = el.is_visible()
+                except Exception:
+                    vis = True
+                if not vis:
+                    hidden += 1
+                    continue
+                try:
+                    ctype = el.element_info.control_type or "?"
+                    cname = el.class_name() or ""
+                    name = (el.window_text() or "").replace("\n", " ").strip()
+                    if len(name) > 30:
+                        name = name[:30] + "…"
+                    rr = el.rectangle()
+                    cx = (rr.left + rr.right) // 2
+                    cy = (rr.top + rr.bottom) // 2
+                    items.append("%s %s 「%s」 (%d,%d)-(%d,%d) c(%d,%d)"
+                                 % (ctype, cname, name, rr.left, rr.top,
+                                    rr.right, rr.bottom, cx, cy))
+                except Exception:
+                    continue
+            if depth < 4:
+                try:
+                    for ch in el.children():
+                        queue.append((ch, depth + 1))
+                except Exception:
+                    pass
+        lines.append("UIA: 可见控件 %d 个(另有 %d 个隐藏, 只列前 %d 个, 用时 %.1f 秒)"
+                     % (len(items), hidden, max_items, time.time() - t0))
+        lines.extend(items)
+        if len(items) < 10:
+            # UIA sees almost nothing: the app may draw its own controls
+            # or expose only classic Win32 ones. Try the win32 backend.
+            try:
+                wdesk = Desktop(backend="win32")
+                import ctypes
+                hwnd = ctypes.windll.user32.GetForegroundWindow()
+                wtarget = wdesk.window(handle=hwnd)
+                witems = []
+                for ch in wtarget.descendants():
+                    try:
+                        cn = ch.class_name() or ""
+                        nm = (ch.window_text() or "").replace("\n", " ").strip()
+                        if len(nm) > 30:
+                            nm = nm[:30] + "…"
+                        rr = ch.rectangle()
+                        witems.append("%s 「%s」 (%d,%d)-(%d,%d)"
+                                      % (cn, nm, rr.left, rr.top, rr.right, rr.bottom))
+                    except Exception:
+                        continue
+                    if len(witems) >= 40:
+                        break
+                lines.append("Win32: 子控件 %d 个(只列前 40 个)" % len(witems))
+                lines.extend(witems)
+            except Exception as e:
+                lines.append("Win32 后备探查失败: %s" % e)
+        text = "\n".join(lines)
+        if len(text) > 15000:
+            text = text[:15000] + "\n…(已截断)"
+        return text
+    except Exception as e:
+        return "探查失败: %s" % e
+
+
 def do_action(a):
     t = (a.get("type") or "").strip()
+    if t == "probe":
+        return probe_controls(a.get("title") or None)
     if t == "click":
         pyautogui.click(int(a.get("x", 0)), int(a.get("y", 0)))
         return "点击(%s,%s)" % (a.get("x"), a.get("y"))
