@@ -31,7 +31,7 @@ from tkinter import scrolledtext
 import pyautogui
 import pyperclip
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
@@ -74,16 +74,20 @@ def screenshot_b64():
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def probe_controls(title=None, max_items=150, time_budget=25.0):
-    """Dump the UI Automation control tree of a window (v0.2.0 probe).
+def probe_controls(title=None, max_items=150, time_budget=25.0, target_class=None, depth_cap=4):
+    """Dump the UI Automation control tree of a window (v0.2.1 probe).
 
     Target: the window whose title contains `title`, or the foreground
-    window when title is empty. Returns a plain-text summary:
-    one line per visible control: TYPE | ClassName | "name" |
-    rect(L,T,R,B) | center(cx,cy). UIA first; if it sees almost
-    nothing, also try the classic Win32 backend and report that.
-    Capped by item count, text size and time so the relay result
-    stays small. Never raises: failures become a short message.
+    window when title is empty. When `target_class` is given, first
+    find the descendant with that class name (e.g. TBuyBill, the
+    MDI child form) and dump ITS subtree instead, with a deeper
+    walk, so fields nested inside a child form are reached.
+    Returns a plain-text summary: one line per visible control:
+    TYPE | ClassName | "name" | rect(L,T,R,B) | center(cx,cy).
+    UIA first; if it sees almost nothing, also try the classic
+    Win32 backend and report that. Capped by item count, text size
+    and time so the relay result stays small. Never raises:
+    failures become a short message.
     """
     import time
     t0 = time.time()
@@ -111,6 +115,37 @@ def probe_controls(title=None, max_items=150, time_budget=25.0):
             if not hwnd:
                 return "探查: 取不到前台窗口"
             target = desk.window(handle=hwnd)
+        if target_class:
+            # MDI child forms are not top-level windows: search down
+            # from the target window for the first descendant whose
+            # class name matches, then dump that subtree.
+            found = None
+            queue = [target]
+            seen = set()
+            while queue and time.time() - t0 < 15.0:
+                el = queue.pop(0)
+                try:
+                    eid = el.element_info.handle
+                except Exception:
+                    eid = id(el)
+                if eid in seen:
+                    continue
+                seen.add(eid)
+                try:
+                    if (el.class_name() or "") == target_class:
+                        found = el
+                        break
+                except Exception:
+                    pass
+                try:
+                    for ch in el.children():
+                        queue.append(ch)
+                except Exception:
+                    pass
+            if found is None:
+                return "探查: 在窗口里没找到类名「%s」的控件" % target_class
+            target = found
+            depth_cap = max(depth_cap, 5)
         try:
             wtitle = target.window_text() or ""
             wclass = target.class_name() or ""
@@ -156,7 +191,7 @@ def probe_controls(title=None, max_items=150, time_budget=25.0):
                                     rr.right, rr.bottom, cx, cy))
                 except Exception:
                     continue
-            if depth < 4:
+            if depth < depth_cap:
                 try:
                     for ch in el.children():
                         queue.append((ch, depth + 1))
@@ -202,7 +237,8 @@ def probe_controls(title=None, max_items=150, time_budget=25.0):
 def do_action(a):
     t = (a.get("type") or "").strip()
     if t == "probe":
-        return probe_controls(a.get("title") or None)
+        return probe_controls(a.get("title") or None,
+                              target_class=a.get("class") or None)
     if t == "click":
         pyautogui.click(int(a.get("x", 0)), int(a.get("y", 0)))
         return "点击(%s,%s)" % (a.get("x"), a.get("y"))
