@@ -47,6 +47,16 @@ Muse 再看截图决定下一步。
 - open: 打开文件/程序 {"type":"open","path":"..."}
 - sleep: 等几秒 {"type":"sleep","seconds":2}
 - screenshot: 只截屏 {"type":"screenshot"}
+
+本地接口 (v0.3.3 新增, 供千问的 MCP 服务器调用, 不走中间站):
+本机 HTTP 服务, 只监听 127.0.0.1:18791, 不用口令 (本机程序才能连)。
+- GET /ping -> {"ok": true, "version": "0.3.3"}
+- POST /task {"goal": "...", "actions": [...]} -> 执行完返回
+  {"status": "done"/"failed", "note": "...", "screenshot": "<base64 JPEG>"}。
+  一次只执行一个任务, 正在执行时再来的 /task 返回 {"status": "busy"}。
+- GET /screenshot -> {"screenshot": "<base64 JPEG>"}。
+本地接口和中间站轮询共用同一把执行锁, 不会两个任务同时抢鼠标。
+程序一打开本地接口就启动, 不用点"开始"。
 """
 import base64
 import io
@@ -59,15 +69,19 @@ import time
 import tkinter as tk
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import scrolledtext
 
 import pyautogui
 import pyperclip
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
+# 本地接口 (只本机, 供千问的 MCP 服务器调用, 不走中间站)
+LOCAL_HOST = "127.0.0.1"
+LOCAL_PORT = 18791
 
 # 表头字段: 界面标签 -> (内部名, 中心点真实像素, 来自探查 job 274)
 FIELD_MAP = {
@@ -879,6 +893,133 @@ def do_action(a):
     return "未知动作 %s" % t
 
 
+# ---------------- 执行动作 (relay 任务和本地接口共用) ----------------
+
+# 一次只执行一个任务: relay 任务和本地 /task 共用这把锁, 避免
+# 两个任务同时抢鼠标。本地 /task 拿不到锁时直接返回 busy;
+# relay 任务拿不到锁时等一会儿 (本地任务一般 1-3 分钟)。
+_exec_lock = threading.Lock()
+
+
+def execute_actions(actions):
+    """执行一个动作列表, 返回 (status, note)。调用方先拿 _exec_lock。"""
+    notes = []
+    status = "done"
+    try:
+        w, h = pyautogui.size()
+        notes.append("屏幕 %dx%d" % (w, h))
+    except Exception:
+        pass
+    try:
+        for a in actions or []:
+            notes.append(do_action(a))
+    except Exception as e:
+        status = "failed"
+        notes.append("出错: %s" % e)
+    return status, "; ".join(notes)
+
+
+# ---------------- 本地 HTTP 接口 (只 127.0.0.1, 供千问的 MCP 服务器调用) ----------------
+
+class LocalHandler(BaseHTTPRequestHandler):
+    """本机 HTTP 接口:
+    GET /ping -> {"ok": true, "version": "0.3.3"}
+    POST /task {"goal": "...", "actions": [...]} -> 执行完返回
+        {"status": "done"/"failed", "note": "...", "screenshot": "<base64>"}。
+        正在执行别的任务时返回 {"status": "busy"}。
+    GET /screenshot -> {"screenshot": "<base64>"}。
+    不用口令, 只监听 127.0.0.1, 本机程序才能连。
+    """
+    log_fn = staticmethod(lambda m: None)
+
+    def _send_json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n) if n > 0 else b""
+        try:
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            return None
+
+    def do_GET(self):
+        if self.path == "/ping":
+            self._send_json({"ok": True, "version": VERSION})
+        elif self.path == "/screenshot":
+            try:
+                shot = screenshot_b64()
+            except Exception as e:
+                self._send_json({"error": "截屏失败: %s" % e}, 500)
+                return
+            self._send_json({"screenshot": shot})
+        else:
+            self._send_json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if self.path != "/task":
+            self._send_json({"error": "not found"}, 404)
+            return
+        data = self._read_json()
+        if data is None:
+            self._send_json({"error": "bad json"}, 400)
+            return
+        if not _exec_lock.acquire(blocking=False):
+            self._send_json({"status": "busy"})
+            return
+        try:
+            goal = (data.get("goal") or "").strip()
+            self.log_fn("本地任务: %s" % goal)
+            status, note = execute_actions(data.get("actions") or [])
+            try:
+                shot = screenshot_b64()
+            except Exception as e:
+                shot = ""
+                note += "; 截屏失败: %s" % e
+            self._send_json({"status": status, "note": note, "screenshot": shot})
+            self.log_fn("本地任务完成(%s)" % status)
+        finally:
+            _exec_lock.release()
+
+    def log_message(self, fmt, *args):
+        # 不往 stderr 刷 HTTP 日志, 安静点
+        pass
+
+
+class LocalServer:
+    """本机 HTTP 接口服务器线程。"""
+
+    def __init__(self, log):
+        self.log = log
+        self.httpd = None
+        self.thread = None
+
+    def start(self):
+        try:
+            LocalHandler.log_fn = staticmethod(self.log)
+            self.httpd = ThreadingHTTPServer((LOCAL_HOST, LOCAL_PORT), LocalHandler)
+            self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+            self.thread.start()
+            self.log("本地接口已启动: http://%s:%d (只本机, 供千问调用)" % (LOCAL_HOST, LOCAL_PORT))
+        except Exception as e:
+            self.log("本地接口启动失败: %s" % e)
+
+    def stop(self):
+        try:
+            if self.httpd:
+                self.httpd.shutdown()
+        except Exception:
+            pass
+
+
 class Agent:
     def __init__(self, relay, token, log):
         self.relay = relay.rstrip("/")
@@ -916,30 +1057,20 @@ class Agent:
     def run_job(self, job):
         jid = job.get("id")
         self.log("接到任务 #%s: %s" % (jid, job.get("goal", "")))
-        notes = []
-        status = "done"
-        try:
-            w, h = pyautogui.size()
-            notes.append("屏幕 %dx%d" % (w, h))
-        except Exception:
-            pass
-        try:
-            for a in job.get("actions") or []:
-                notes.append(do_action(a))
-        except Exception as e:
-            status = "failed"
-            notes.append("出错: %s" % e)
-        try:
-            shot = screenshot_b64()
-        except Exception as e:
-            shot = ""
-            notes.append("截屏失败: %s" % e)
+        # 和本地 /task 共用一把锁: 本地任务在跑时这里等着, 不抢鼠标
+        with _exec_lock:
+            status, note = execute_actions(job.get("actions") or [])
+            try:
+                shot = screenshot_b64()
+            except Exception as e:
+                shot = ""
+                note += "; 截屏失败: %s" % e
         last_err = None
         for attempt in range(3):
             try:
                 http_json("%s/pc/result" % self.relay, {
                     "token": self.token, "job_id": jid, "status": status,
-                    "note": "; ".join(notes), "screenshot": shot,
+                    "note": note, "screenshot": shot,
                 }, timeout=30)
                 self.log("任务 #%s 已交回(%s)" % (jid, status))
                 return
@@ -969,9 +1100,14 @@ def main():
     token_e.pack(padx=10, fill="x")
     status = tk.Label(root, text="未开始", fg="gray")
     status.pack(anchor="w", padx=10, pady=(10, 0))
+    tk.Label(root, text="本地接口: http://127.0.0.1:18791 (只本机, 千问用)",
+             fg="gray").pack(anchor="w", padx=10)
     text = scrolledtext.ScrolledText(root, height=12)
     text.pack(padx=10, pady=10, fill="both", expand=True)
     agent = Agent(cfg.get("relay", DEFAULT_RELAY), cfg.get("token", ""), log)
+    # 本地接口一打开就启动, 不用点"开始", 供千问的 MCP 服务器调用
+    local = LocalServer(log)
+    local.start()
 
     def pump():
         while True:
