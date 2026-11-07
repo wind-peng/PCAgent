@@ -40,6 +40,10 @@ Muse 再看截图决定下一步。
   后面的行由 nextrow 定位, 不用传。
 - nextrow: 到下一行商品编号 {"type":"nextrow"}
   (向下箭头到下一行同列, 再按 Home 到行首)
+- activate: 按名字把窗口调到前面, 不用看截图
+  {"type":"activate","title":"导航图"} 或 {"type":"activate","class":"TfrmBrFace"}
+  顶层窗口和子窗口(MDI 导航图/入库单)都能找; 最小化的先恢复。
+  用法: 先调千方百剂主窗口到前面, 再调导航图, 再点采购入库单图标。
 - open: 打开文件/程序 {"type":"open","path":"..."}
 - sleep: 等几秒 {"type":"sleep","seconds":2}
 - screenshot: 只截屏 {"type":"screenshot"}
@@ -60,7 +64,7 @@ from tkinter import scrolledtext
 import pyautogui
 import pyperclip
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
@@ -737,6 +741,71 @@ def _nextrow(a):
         return "下一行失败: %s" % e
 
 
+def _activate(a):
+    """按名字把窗口调到前面, 不用看截图:
+    title 含文字 或 class 等于类名。顶层窗口和子窗口
+    (MDI 导航图/入库单)都能找; 最小化的先恢复。"""
+    try:
+        from pywinauto import Desktop
+        title = (a.get("title") or "").strip()
+        cls = (a.get("class") or "").strip()
+        if not title and not cls:
+            return "调窗口失败: 没给 title 或 class"
+        desk = Desktop(backend="uia")
+        best = None
+        best_rank = 99
+        for w in desk.windows():
+            cands = [w]
+            try:
+                for el in _bfs(w, timeout=5.0):
+                    cands.append(el)
+            except Exception:
+                pass
+            for el in cands:
+                try:
+                    t = (el.window_text() or "")
+                except Exception:
+                    t = ""
+                try:
+                    c = (el.class_name() or "")
+                except Exception:
+                    c = ""
+                rank = None
+                if cls and c == cls:
+                    rank = 0
+                elif title and t == title:
+                    rank = 1
+                elif title and title in t:
+                    rank = 2
+                if rank is not None and rank < best_rank:
+                    best = el
+                    best_rank = rank
+                    if rank == 0:
+                        break
+            if best_rank == 0:
+                break
+        if best is None:
+            return "调窗口失败: 没找到「%s%s」" % (title, (" class=" + cls) if cls else "")
+        try:
+            best.restore()
+        except Exception:
+            pass
+        time.sleep(0.3)
+        try:
+            best.set_focus()
+        except Exception as e:
+            return "调窗口失败: 放前面失败 %s" % e
+        time.sleep(0.8)
+        try:
+            t = best.window_text() or ""
+            r = best.rectangle()
+            return "调窗口到前面「%s」(%s,%s)-(%s,%s)" % (t, r.left, r.top, r.right, r.bottom)
+        except Exception:
+            return "调窗口到前面「%s」" % title
+    except Exception as e:
+        return "调窗口失败: %s" % e
+
+
 def do_action(a):
     t = (a.get("type") or "").strip()
     if t == "probe":
@@ -752,6 +821,8 @@ def do_action(a):
         return _fillrow(a)
     if t == "nextrow":
         return _nextrow(a)
+    if t == "activate":
+        return _activate(a)
     if t == "keytext":
         return _type_keys(a.get("text", ""), ime_en=bool(a.get("ime_en", True)))
     if t == "click":
