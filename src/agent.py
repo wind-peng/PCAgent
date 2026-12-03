@@ -59,23 +59,31 @@ Muse 再看截图决定下一步。
 程序一打开本地接口就启动, 不用点"开始"。
 """
 import base64
+import ctypes
 import io
 import json
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 import urllib.error
 import urllib.request
+from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import scrolledtext
 
 import pyautogui
 import pyperclip
 
-VERSION = "0.3.3"
+try:
+    import pywinauto  # noqa: F401  # 先导入: 它会确定 COM 线程模式(sys.coinit_flags)
+except Exception:
+    pass
+
+VERSION = "0.3.4"
 DEFAULT_RELAY = "https://dapeng.pythonanywhere.com"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 POLL_SECONDS = 2.0
@@ -145,6 +153,118 @@ def screenshot_b64():
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=60)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+# ---------------- 常驻工作线程 (UIA 必须在固定的、初始化过 COM 的线程里用) ----------------
+# 背景: 本地接口是 ThreadingHTTPServer, 每个请求一个新线程。UIA 是 COM
+# 组件, 新线程里不初始化 COM 就调 UIA, 枚举会静默返回空(表现为
+# "没找到千方百剂主窗口"), 有时还会让进程直接崩掉。所以所有动作都
+# 丢到一个常驻线程里执行: 该线程启动时初始化一次 COM, 之后一直复用,
+# 行为和"刚启动后第一个任务"完全一致。
+
+_worker_q = queue.Queue()
+_worker_started = False
+_worker_lock = threading.Lock()
+
+
+def _worker_loop():
+    try:
+        import pythoncom
+        # 与 pywinauto 一致: 用 MTA(sys.coinit_flags 由 pywinauto 导入时设定)
+        pythoncom.CoInitializeEx(getattr(sys, "coinit_flags", 0))
+    except Exception:
+        pass
+    while True:
+        fn, box, ev = _worker_q.get()
+        try:
+            box["result"] = fn()
+        except BaseException as e:  # noqa: BLE001
+            box["error"] = e
+        finally:
+            ev.set()
+
+
+def _ensure_worker():
+    global _worker_started
+    with _worker_lock:
+        if not _worker_started:
+            _worker_started = True
+            threading.Thread(target=_worker_loop, daemon=True).start()
+
+
+def run_on_worker(fn):
+    """把 fn 放到常驻工作线程执行并等结果(线程里已经初始化好 COM)。"""
+    _ensure_worker()
+    box, ev = {}, threading.Event()
+    _worker_q.put((fn, box, ev))
+    ev.wait()
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+# ---------------- Win32 窗口查找(不依赖 UIA/COM, 当兜底和 activate 用) ----------------
+
+_user32 = ctypes.windll.user32
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetClassNameW.restype = ctypes.c_int
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsIconic.argtypes = [wintypes.HWND]
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_user32.BringWindowToTop.argtypes = [wintypes.HWND]
+_user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.GetForegroundWindow.restype = wintypes.HWND
+
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def _win_title(hwnd):
+    buf = ctypes.create_unicode_buffer(512)
+    _user32.GetWindowTextW(hwnd, buf, 512)
+    return buf.value
+
+
+def _win_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    _user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _win_enum(title_sub=None, class_name=None, top_level=True, parent=0):
+    """枚举窗口, 返回 [(hwnd, 标题, 类名)]。
+    top_level=True 枚举顶层可见窗口; False 枚举 parent 的所有后代。
+    title_sub 按"包含"匹配(不区分大小写), class_name 精确匹配。"""
+    hits = []
+
+    def collect(h):
+        t = _win_title(h)
+        c = _win_class(h)
+        if class_name and c != class_name:
+            return
+        if title_sub and title_sub.lower() not in t.lower():
+            return
+        hits.append((h, t, c))
+
+    if top_level:
+        def cb(h, lp):
+            if _user32.IsWindowVisible(h):
+                collect(h)
+            return True
+    else:
+        def cb(h, lp):
+            collect(h)
+            return True
+
+    fn = _WNDENUMPROC(cb)
+    if top_level:
+        _user32.EnumWindows(fn, 0)
+    else:
+        _user32.EnumChildWindows(parent, fn, 0)
+    return hits
 
 
 # ---------------- UIA 查找 ----------------
@@ -418,14 +538,25 @@ def probe_controls(title=None, max_items=150, time_budget=25.0, target_class=Non
         desk = Desktop(backend="uia")
         target = None
         if title:
-            for w in desk.windows():
-                try:
-                    wt = w.window_text() or ""
-                except Exception:
-                    wt = ""
-                if title.lower() in wt.lower():
-                    target = w
-                    break
+            try:
+                for w in desk.windows():
+                    try:
+                        wt = w.window_text() or ""
+                    except Exception:
+                        wt = ""
+                    if title.lower() in wt.lower():
+                        target = w
+                        break
+            except Exception:
+                target = None
+            if target is None:
+                # UIA 枚举不到时用 Win32 兜底定位句柄, 再用 UIA 包一层
+                for h, t, c in _win_enum(title_sub=title, top_level=True):
+                    try:
+                        target = desk.window(handle=h)
+                        break
+                    except Exception:
+                        target = None
             if target is None:
                 return "探查: 没找到标题含「%s」的窗口" % title
         else:
@@ -582,9 +713,15 @@ def _uifill(a):
         if root is None:
             return "填表头失败: 取不到前台窗口"
         el = _find_field(root, name, expect)
+        fallback = False
         if el is None:
-            return "填表头失败: 没找到控件「%s」" % name
-        c = _center(el)
+            # v0.3.4: UIA 找不到时, 用探查时记录的中心坐标兜底(仅限已知字段)
+            if expect is None or not field:
+                return "填表头失败: 没找到控件「%s」" % name
+            c = expect
+            fallback = True
+        else:
+            c = _center(el)
         if c is None:
             return "填表头失败: 控件「%s」没位置" % name
         pyautogui.click(c[0], c[1])
@@ -595,6 +732,9 @@ def _uifill(a):
         if enter:
             pyautogui.press("enter")
             time.sleep(1.0)
+        if fallback:
+            return "填表头 %s=%s (UIA没找到, 按坐标兜底(%d,%d), 请截图确认)" % (
+                field or name, text, c[0], c[1])
         return "填表头 %s=%s" % (field or name, text)
     except Exception as e:
         return "填表头失败: %s" % e
@@ -620,9 +760,13 @@ def _uiselect(a):
         if root is None:
             return "选下拉框失败: 取不到前台窗口"
         el = _find_combo(root, expect)
+        fallback = False
         if el is None:
-            return "选下拉框失败: 没找到 %s 的下拉框" % (field or expect)
-        c = _center(el)
+            # v0.3.4: UIA 找不到时, 用 COMBO_MAP 记录的中心坐标兜底
+            c = expect
+            fallback = True
+        else:
+            c = _center(el)
         if c is None:
             return "选下拉框失败: 下拉框没位置"
         pyautogui.click(c[0], c[1])
@@ -632,6 +776,9 @@ def _uiselect(a):
         time.sleep(0.3)
         pyautogui.press("enter")
         time.sleep(1.0)
+        if fallback:
+            return "选下拉框 %s=%s (UIA没找到, 按坐标兜底(%d,%d), 请截图确认)" % (
+                field or expect, text, c[0], c[1])
         return "选下拉框 %s=%s" % (field or expect, text)
     except Exception as e:
         return "选下拉框失败: %s" % e
@@ -756,91 +903,73 @@ def _nextrow(a):
 
 
 def _activate(a):
-    """按名字把窗口调到前面, 不用看截图:
-    title 含文字 或 class 等于类名。顶层窗口和子窗口
-    (MDI 导航图/入库单)都能找。
-    办法: 先按标题在顶层窗口里找千方百剂主窗口
-    (探查同款办法), 再从主窗口往下找子窗口。
+    """按名字把窗口调到前面, 不用看截图(v0.3.4: 改用 Win32 API, 不依赖 UIA/COM)。
+    title 含文字 或 class 等于类名。顶层窗口和子窗口(MDI 导航图/入库单)都能找。
+    先按标题找千方百剂主窗口, 再在主窗口的后代里按 class/标题找子窗口;
+    找不到子窗口再到顶层窗口里找一遍。
     主窗口调出来后直接最大化, 这样坐标才对得上;
-    只有被最小化了才按恢复, 最大化的不动它。"""
+    只有被最小化了才恢复, 最大化的不动它。"""
     try:
-        from pywinauto import Desktop
         title = (a.get("title") or "").strip()
         cls = (a.get("class") or "").strip()
         if not title and not cls:
             return "调窗口失败: 没给 title 或 class"
-        desk = Desktop(backend="uia")
-        # 1) 先找千方百剂主窗口: 顶层窗口里标题含"千方百剂"的
+        # 1) 找千方百剂主窗口: 顶层窗口里类名 TfrmMainClient, 或标题含"千方百剂"
         main = None
-        for w in desk.windows():
-            try:
-                wt = w.window_text() or ""
-            except Exception:
-                wt = ""
-            if "千方百剂" in wt:
-                main = w
-                break
+        cands = _win_enum(class_name="TfrmMainClient", top_level=True)
+        if not cands:
+            cands = _win_enum(title_sub="千方百剂", top_level=True)
+        if cands:
+            main = cands[0]
         if main is None:
             return "调窗口失败: 没找到千方百剂主窗口(程序可能没开)"
+        mh, mt, mc = main
         # 2) 目标就是主窗口本身
-        is_main = (cls == "TfrmMainClient") or (title and "千方百剂" in title and not cls)
+        is_main = (cls == "TfrmMainClient") or (bool(title) and "千方百剂" in title and not cls)
+        hwnd, wtitle = None, title
         if is_main:
-            target = main
+            hwnd, wtitle = mh, mt
         else:
-            # 3) 目标是子窗口: 从主窗口往下找
-            try:
-                root = main.wrapper_object()
-            except Exception:
-                root = main
-            target = None
-            for el in _bfs(root, timeout=10.0):
-                try:
-                    c = (el.class_name() or "")
-                except Exception:
-                    c = ""
-                try:
-                    t = (el.window_text() or "")
-                except Exception:
-                    t = ""
-                if cls and c == cls:
-                    target = el
-                    break
-                if title and t == title:
-                    target = el
-                    break
-                if title and title in t and target is None:
-                    target = el
-        if target is None:
+            # 3) 目标是子窗口: 先在主窗口后代里找(class 优先, 再标题包含)
+            if cls:
+                cands = _win_enum(class_name=cls, top_level=False, parent=mh)
+                if cands:
+                    hwnd, wtitle = cands[0][0], cands[0][1]
+            if hwnd is None and title:
+                cands = _win_enum(title_sub=title, top_level=False, parent=mh)
+                if cands:
+                    hwnd, wtitle = cands[0][0], cands[0][1]
+            # 4) 再在顶层窗口里找一遍(入库单可能是独立顶层窗口)
+            if hwnd is None and title:
+                cands = _win_enum(title_sub=title, top_level=True)
+                if cands:
+                    hwnd, wtitle = cands[0][0], cands[0][1]
+        if hwnd is None:
             return "调窗口失败: 没找到「%s%s」" % (title, (" class=" + cls) if cls else "")
+        # 5) 只能动根窗口(子窗口最大化会变怪); 最小化的先恢复
+        root = _user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
+        if _user32.IsIconic(root):
+            _user32.ShowWindow(root, 9)  # SW_RESTORE
+            time.sleep(0.3)
         try:
-            wobj = target.wrapper_object()
-        except Exception:
-            wobj = target
-        # 只有最小化了才恢复; 最大化的不动, 不然会变小
-        try:
-            if wobj.is_minimized():
-                wobj.restore()
-                time.sleep(0.3)
+            _user32.ShowWindow(root, 3)  # SW_MAXIMIZE: 主窗口最大化, 坐标才对得上
+            time.sleep(0.3)
         except Exception:
             pass
+        _user32.BringWindowToTop(root)
+        _user32.SetForegroundWindow(root)
+        time.sleep(0.3)
+        if hwnd != root:
+            _user32.BringWindowToTop(hwnd)
+            _user32.SetForegroundWindow(hwnd)
+            time.sleep(0.2)
         try:
-            wobj.set_focus()
-        except Exception as e:
-            return "调窗口失败: 放前面失败 %s" % e
-        time.sleep(0.5)
-        # 主窗口直接最大化, 保证坐标对得上
-        if is_main:
-            try:
-                wobj.maximize()
-                time.sleep(0.5)
-            except Exception:
-                pass
-        try:
-            t = wobj.window_text() or ""
-            r = wobj.rectangle()
-            return "调窗口到前面「%s」(%s,%s)-(%s,%s)" % (t, r.left, r.top, r.right, r.bottom)
+            rr = wintypes.RECT()
+            _user32.GetWindowRect(root, ctypes.byref(rr))
+            return "调窗口到前面「%s」(%d,%d)-(%d,%d)" % (
+                wtitle or title or cls, rr.left, rr.top, rr.right, rr.bottom)
         except Exception:
-            return "调窗口到前面「%s」" % (title or cls)
+            return "调窗口到前面「%s」" % (wtitle or title or cls)
     except Exception as e:
         return "调窗口失败: %s" % e
 
@@ -902,21 +1031,29 @@ _exec_lock = threading.Lock()
 
 
 def execute_actions(actions):
-    """执行一个动作列表, 返回 (status, note)。调用方先拿 _exec_lock。"""
-    notes = []
-    status = "done"
+    """执行一个动作列表, 返回 (status, note)。调用方先拿 _exec_lock。
+    v0.3.4: 整个动作列表放到常驻工作线程里跑(该线程已初始化 COM),
+    UIA 查找才会稳定, 不会再出现"第二个任务找不到窗口"。"""
+    def _run():
+        notes = []
+        status = "done"
+        try:
+            w, h = pyautogui.size()
+            notes.append("屏幕 %dx%d" % (w, h))
+        except Exception:
+            pass
+        try:
+            for a in actions or []:
+                notes.append(do_action(a))
+        except Exception as e:
+            status = "failed"
+            notes.append("出错: %s" % e)
+        return status, "; ".join(notes)
+
     try:
-        w, h = pyautogui.size()
-        notes.append("屏幕 %dx%d" % (w, h))
-    except Exception:
-        pass
-    try:
-        for a in actions or []:
-            notes.append(do_action(a))
+        return run_on_worker(_run)
     except Exception as e:
-        status = "failed"
-        notes.append("出错: %s" % e)
-    return status, "; ".join(notes)
+        return "failed", "动作线程出错: %s" % e
 
 
 # ---------------- 本地 HTTP 接口 (只 127.0.0.1, 供千问的 MCP 服务器调用) ----------------
